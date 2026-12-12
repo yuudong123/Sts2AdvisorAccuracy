@@ -6,7 +6,7 @@ The panel is styled like SpireAdvisor's HUD (same fonts, colours and HUD scale) 
 
 ## Install
 
-Subscribe on the [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3855053765), or download `AdvisorAccuracy-<version>.zip` from [Releases](https://github.com/yuudong123/Sts2AdvisorAccuracy/releases) and extract it into the game's `mods/` folder (you get `mods/AdvisorAccuracy/`). SpireAdvisor must be installed and its local advisor working.
+Subscribe on the [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3855053765), or download `AdvisorAccuracy-<version>.zip` from [Releases](https://github.com/yuudong123/Sts2AdvisorAccuracy/releases) and extract it into the game's `mods/` folder (you get `mods/AdvisorAccuracy/`). SpireAdvisor must be installed too.
 
 ## Scoring
 
@@ -35,7 +35,7 @@ Test switch: environment variable `ADVISOR_ACCURACY_DEBUG=1` also scores SpireAd
 
 # Advisor Accuracy (한국어)
 
-설치: [스팀 창작마당](https://steamcommunity.com/sharedfiles/filedetails/?id=3855053765)에서 구독하거나, [Releases](https://github.com/yuudong123/Sts2AdvisorAccuracy/releases)에서 zip을 받아 게임의 `mods/` 폴더에 풉니다(`mods/AdvisorAccuracy/`). SpireAdvisor가 설치돼 있고 로컬 어드바이저가 동작해야 합니다.
+설치: [스팀 창작마당](https://steamcommunity.com/sharedfiles/filedetails/?id=3855053765)에서 구독하거나, [Releases](https://github.com/yuudong123/Sts2AdvisorAccuracy/releases)에서 zip을 받아 게임의 `mods/` 폴더에 풉니다(`mods/AdvisorAccuracy/`). SpireAdvisor도 설치돼 있어야 합니다.
 
 전투 밖 선택이 [SpireAdvisor](https://github.com/YuuLuo/spire-advisor) 추천과 얼마나 일치하는지 떠 있는 패널에 보여 줍니다. 패널은 SpireAdvisor HUD와 같은 모양이고 F8로 함께 숨겨지며, 끌어서 옮기고 접을 수 있습니다. SpireAdvisor 1.9.0(게임 0.115.0)이 있어야 하고, 없으면 아무것도 하지 않습니다.
 
