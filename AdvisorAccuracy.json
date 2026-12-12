@@ -1,0 +1,12 @@
+{
+  "id": "AdvisorAccuracy",
+  "name": "Advisor Accuracy",
+  "author": "yuudong2",
+  "description": "Shows how closely your choices outside combat match SpireAdvisor's recommendations, with and without shops. Needs the SpireAdvisor mod.",
+  "version": "0.115.0.1",
+  "min_game_version": "0.115.0",
+  "has_pck": false,
+  "has_dll": true,
+  "dependencies": [],
+  "affects_gameplay": false
+}

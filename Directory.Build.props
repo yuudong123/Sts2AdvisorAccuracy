@@ -1,0 +1,13 @@
+<Project>
+  <!-- Inside a larger workspace, use its settings first. -->
+  <PropertyGroup>
+    <ParentBuildProps>$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)..'))</ParentBuildProps>
+  </PropertyGroup>
+  <Import Project="$(ParentBuildProps)" Condition="'$(ParentBuildProps)' != ''" />
+  <!-- Game folder: -p:Sts2InstallDir=..., the STS2_INSTALL_DIR environment variable, or Steam's default location. -->
+  <PropertyGroup>
+    <Sts2InstallDir Condition="'$(Sts2InstallDir)' == '' and '$(STS2_INSTALL_DIR)' != ''">$(STS2_INSTALL_DIR)</Sts2InstallDir>
+    <Sts2InstallDir Condition="'$(Sts2InstallDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Slay the Spire 2</Sts2InstallDir>
+    <Sts2RuntimeDir Condition="'$(Sts2RuntimeDir)' == ''">$(Sts2InstallDir)\data_sts2_windows_x86_64</Sts2RuntimeDir>
+  </PropertyGroup>
+</Project>
