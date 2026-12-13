@@ -19,11 +19,11 @@ Subscribe on the [Steam Workshop](https://steamcommunity.com/sharedfiles/filedet
 
 Each run's tally is saved in `mod_configs/AdvisorAccuracy/runs/` (the 100 most recent runs).
 
-**Saves, Continue and floor restart.** Whenever the game writes the run save file, the tally is committed with that save's time. Loading a run from a save (Continue, or Undo And Restart's floor restart, which reloads the same save) puts the tally back to what was committed with it, so a choice made after the save and replayed counts once. Undo And Restart's undo/redo works only inside combat, which is never scored, so it does not change the tally.
+**Saves, Continue and floor restart.** Whenever the game writes the run save file, the tally is committed with that save's time. Loading a run from a save (Continue, or Undo And Restart's floor restart, which reloads the same save) puts the tally back to what was committed with it, so a choice made after the save and replayed counts once. The choice that led to a save (the map node, the Neow option) is in that save, so it stays counted. If a save is loaded that this mod never saw being written (the mod was added mid-run), the tally is kept as it is and tied to that save. Undo And Restart's undo/redo works only inside combat, which is never scored, so it does not change the tally.
 
 ## How it reads SpireAdvisor
 
-SpireAdvisor already works out which action you took on each decision it asked its model about (`AdvisorLoop.ResolvePrevious`). This mod patches that method and `OnFrame` with Harmony and reads SpireAdvisor's private fields by name (`_askedKind`, `_asked`, `_askedReply`, `_prevAction`, `_autoPlay`). If a SpireAdvisor update renames them, the mod logs a warning and stays off.
+SpireAdvisor already works out which action you took on each decision it asked its model about (`AdvisorLoop.ResolvePrevious`). This mod patches that method and `OnFrame` with Harmony and reads SpireAdvisor's private fields by name (`_askedKind`, `_asked`, `_askedReply`, `_prevAction`, `_autoPlay`). If a SpireAdvisor update renames them, the mod logs a warning and stays off. An error while running is logged once and skips that step; it does not switch the mod off.
 
 Test switch: environment variable `ADVISOR_ACCURACY_DEBUG=1` also scores SpireAdvisor's auto-play and logs every scored move.
 
@@ -45,4 +45,4 @@ Test switch: environment variable `ADVISOR_ACCURACY_DEBUG=1` also scores SpireAd
 - 상점 방문 한 번은 한 수입니다. 각 단계(구매, 나가기)는 "그 단계에서 산 것"과 "그 단계에 진열돼 있었고 이번 방문에서 나중에 산 것" 중 가장 좋은 점수로 채점하고, 그 평균이 방문 점수입니다. 순서만 바꿔 산 것은 깎이지 않고, 배달원이 새로 채운 물건은 이전 단계에 있던 것으로 치지 않습니다.
 - 첫 숫자는 상점에서 한 일을 모두 뺀 값이고, "상점 포함"은 넣은 값입니다.
 - 선택은 확정될 때 반영됩니다. 다음 결정이 나올 때까지 기다렸다가, 그 결정이 기다리던 결정과 똑같은 모습(골드, 체력, 덱, 유물, 포션, 선택지가 같음)으로 다시 나오면 취소로 보고 그 선택과 이후 선택을 버립니다. 그래서 강화를 고르고 카드를 골랐다가 취소하면 아무것도 세지 않습니다. 카드 보상 넘기기는 보상 화면을 떠날 때 확정되고, 넘긴 보상을 다시 열면 넘기기는 버리고 마지막 선택만 셉니다.
-- 런 저장이 만들어질 때마다 점수도 함께 기록하고, 저장에서 런을 불러오면(이어하기, Undo And Restart의 층 다시 시작) 그 저장 시점 점수로 되돌립니다. 언두/리두는 전투 안에서만 동작하고 전투는 채점하지 않으므로 점수에 영향이 없습니다.
+- 런 저장이 만들어질 때마다 점수도 함께 기록하고, 저장에서 런을 불러오면(이어하기, Undo And Restart의 층 다시 시작) 그 저장 시점 점수로 되돌립니다. 저장을 만든 선택(지도 이동, 니오우 선택)은 그 저장에 들어 있으므로 되돌려도 남습니다. 언두/리두는 전투 안에서만 동작하고 전투는 채점하지 않으므로 점수에 영향이 없습니다.

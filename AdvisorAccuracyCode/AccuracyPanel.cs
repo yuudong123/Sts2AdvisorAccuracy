@@ -11,7 +11,7 @@ namespace AdvisorAccuracyCode;
 /// </summary>
 internal static class AccuracyPanel
 {
-    private static readonly string SettingsPath = Path.Combine(OS.GetUserDataDir(), "mod_configs", MainFile.ModId, "settings.json");
+    private static string SettingsPath() => Path.Combine(OS.GetUserDataDir(), "mod_configs", MainFile.ModId, "settings.json");
 
     private static CanvasLayer? _layer;
     private static PanelContainer? _panel;
@@ -27,7 +27,16 @@ internal static class AccuracyPanel
     private static GridContainer? _kinds;
     private static float _scale = 1f;
     private static Font? _font;
-    private static string? _rendered;
+    private static RunLedger? _shown;
+    private static int _shownVersion;
+    private static string? _shownTitle;
+    private static Vector2 _viewport;
+
+    /// <summary>Rows are listed in a fixed order, so they do not jump around as the counts change.</summary>
+    private static readonly string[] KindOrderList =
+    {
+        "Map", "CardReward", "Event", "Rest", "CardSelect", "Bundle", "Crystal", RunLedger.ShopCardSelectKind,
+    };
 
     private static bool _settingsLoaded;
     private static Vector2 _position = new(24, 132);
@@ -35,37 +44,68 @@ internal static class AccuracyPanel
     private static bool _dragging;
     private static Vector2 _dragOffset;
 
-    public static void Sync(bool inRun)
+    /// <summary>Every frame: show the panel for <paramref name="ledger"/>'s run, or hide it when there is none.</summary>
+    public static void Sync(RunLedger? ledger)
     {
-        NGame? game = NGame.Instance;
-        if (game == null || !GodotObject.IsInstanceValid(game))
+        try
+        {
+            NGame? game = NGame.Instance;
+            if (game == null || !GodotObject.IsInstanceValid(game))
+            {
+                return;
+            }
+
+            bool visible = ledger != null && AdvisorStyle.AdvisorHudVisible;
+            if (!Built)
+            {
+                if (!visible)
+                {
+                    return; // nothing to show yet, so nothing to build
+                }
+
+                Build(game);
+            }
+            else if (Math.Abs(_scale - AdvisorStyle.Scale) > 0.001f || (visible && !ReferenceEquals(_font, AdvisorStyle.BodyFont)))
+            {
+                // SpireAdvisor picks its fonts after start-up and again when the game language changes.
+                Build(game);
+            }
+
+            if (_layer!.Visible != visible)
+            {
+                _layer.Visible = visible;
+                _dragging = false;
+            }
+
+            if (!visible)
+            {
+                return;
+            }
+
+            KeepOnScreen();
+            Refresh(ledger!);
+        }
+        catch (Exception e)
+        {
+            Errors.Report("Could not draw the match rate panel", e);
+        }
+    }
+
+    /// <summary>Whether the panel's nodes exist (they go with the game's root node when that is replaced).</summary>
+    private static bool Built =>
+        _layer != null && GodotObject.IsInstanceValid(_layer) && _panel != null && GodotObject.IsInstanceValid(_panel);
+
+    /// <summary>After the window changes size the saved position may lie outside it.</summary>
+    private static void KeepOnScreen()
+    {
+        Vector2 viewport = _panel!.GetViewport()?.GetVisibleRect().Size ?? Vector2.Zero;
+        if (viewport == _viewport || _dragging)
         {
             return;
         }
 
-        if (_layer == null || !GodotObject.IsInstanceValid(_layer) || Math.Abs(_scale - AdvisorStyle.Scale) > 0.001f)
-        {
-            Build(game);
-        }
-
-        bool visible = inRun && AdvisorStyle.AdvisorHudVisible;
-        if (_layer!.Visible != visible)
-        {
-            _layer.Visible = visible;
-            _dragging = false;
-        }
-
-        if (!visible)
-        {
-            return;
-        }
-
-        if (!ReferenceEquals(_font, AdvisorStyle.BodyFont))
-        {
-            Build(game); // SpireAdvisor picks its fonts after start-up and again when the game language changes.
-        }
-
-        Refresh();
+        _viewport = viewport;
+        _panel.Position = Clamp(_position);
     }
 
     private static void Build(NGame game)
@@ -78,7 +118,8 @@ internal static class AccuracyPanel
 
         _scale = AdvisorStyle.Scale;
         _font = AdvisorStyle.BodyFont;
-        _rendered = null;
+        _shown = null;
+        _viewport = Vector2.Zero;
 
         _layer = new CanvasLayer { Layer = 90, Name = "AdvisorAccuracyHud", Visible = false };
         game.AddChild(_layer);
@@ -139,41 +180,43 @@ internal static class AccuracyPanel
         _panel.Position = Clamp(_position);
     }
 
-    private static void Refresh()
+    private static void Refresh(RunLedger ledger)
     {
-        RunTally? tally = AccuracyTracker.Current;
-        ShopVisit? open = AccuracyTracker.OpenVisit;
-        (double? without, int moves) = tally?.WithoutShops() ?? (null, 0);
-        (double? with, _) = tally?.WithShops(open) ?? (null, 0);
-        List<(string Name, double? Value, int Count)> kinds = new();
-        if (tally != null)
-        {
-            foreach ((string kind, Bucket b) in tally.Kinds.OrderByDescending(k => k.Value.Count))
-            {
-                kinds.Add((Text.Kind(kind), b.Sum / b.Count, b.Count));
-            }
-
-            (double? shops, int visits) = tally.ShopsOnly(open);
-            if (visits > 0)
-            {
-                kinds.Add((Text.Kind("Shop"), shops, visits));
-            }
-        }
-
-        string key = $"{Text.Title}|{without}|{with}|{moves}|{string.Join(";", kinds)}";
-        if (key == _rendered)
+        string title = Text.Title;
+        if (ReferenceEquals(ledger, _shown) && ledger.Version == _shownVersion && title == _shownTitle)
         {
             return;
         }
 
-        _rendered = key;
-        _title!.Text = "◆ " + Text.Title;
+        RunTally tally = ledger.Tally;
+        ShopVisit? open = ledger.Visit;
+        (double? without, int moves) = tally.WithoutShops();
+        (double? with, _) = tally.WithShops(open);
+        List<(string Name, double? Value, int Count)> kinds = new();
+        foreach ((string kind, Bucket b) in tally.Kinds.OrderBy(k => KindOrder(k.Key)))
+        {
+            if (b.Count > 0)
+            {
+                kinds.Add((Text.Kind(kind), b.Sum / b.Count, b.Count));
+            }
+        }
+
+        (double? shops, int visits) = tally.ShopsOnly(open);
+        if (visits > 0)
+        {
+            kinds.Add((Text.Kind("Shop"), shops, visits));
+        }
+
+        _shown = ledger;
+        _shownVersion = ledger.Version;
+        _shownTitle = title;
+        _title!.Text = "◆ " + title;
         _title.TooltipText = Text.Explain;
         _title.MouseFilter = Control.MouseFilterEnum.Pass;
         SetValue(_without!, string.Format(Text.WithoutShops, Percent(without)), without);
         SetValue(_with!, string.Format(Text.WithShops, Percent(with)), with);
         _moves!.Text = string.Format(Text.Moves, moves);
-        _miniText!.Text = $"◆ {Text.Title} {Percent(without)} · {Percent(with)}";
+        _miniText!.Text = $"◆ {title} {Percent(without)} · {Percent(with)}";
 
         foreach (Node child in _kinds!.GetChildren())
         {
@@ -196,6 +239,12 @@ internal static class AccuracyPanel
         _panel!.ResetSize();
     }
 
+    private static int KindOrder(string kind)
+    {
+        int i = Array.IndexOf(KindOrderList, kind);
+        return i < 0 ? KindOrderList.Length : i;
+    }
+
     private static void SetValue(Label label, string text, double? value)
     {
         label.Text = text;
@@ -204,9 +253,22 @@ internal static class AccuracyPanel
 
     private static void SetCollapsed(bool collapsed)
     {
-        _collapsed = collapsed;
-        ApplyCollapsed();
-        SaveSettings();
+        try
+        {
+            if (!Built)
+            {
+                return;
+            }
+
+            _collapsed = collapsed;
+            ApplyCollapsed();
+            _panel!.Position = Clamp(_panel.Position);
+            SaveSettings();
+        }
+        catch (Exception e)
+        {
+            Errors.Report("Could not fold the match rate panel", e);
+        }
     }
 
     private static void ApplyCollapsed()
@@ -217,33 +279,42 @@ internal static class AccuracyPanel
         _panel.ResetSize();
     }
 
+    /// <summary>Dragging: press on the panel, move, release. The position is saved on release.</summary>
     private static void OnGuiInput(InputEvent e)
     {
-        if (_panel == null)
+        try
         {
-            return;
-        }
-
-        if (e is InputEventMouseButton mb && mb.ButtonIndex == MouseButton.Left)
-        {
-            if (mb.Pressed)
+            if (!Built)
             {
-                _dragging = true;
-                _dragOffset = mb.GlobalPosition - _panel.Position;
-            }
-            else if (_dragging)
-            {
-                _dragging = false;
-                _position = _panel.Position;
-                SaveSettings();
+                return;
             }
 
-            _panel.AcceptEvent();
+            if (e is InputEventMouseButton mb && mb.ButtonIndex == MouseButton.Left)
+            {
+                if (mb.Pressed)
+                {
+                    _dragging = true;
+                    _dragOffset = mb.GlobalPosition - _panel!.Position;
+                }
+                else if (_dragging)
+                {
+                    _dragging = false;
+                    _position = _panel!.Position;
+                    SaveSettings();
+                }
+
+                _panel!.AcceptEvent();
+            }
+            else if (e is InputEventMouseMotion mm && _dragging)
+            {
+                _panel!.Position = Clamp(mm.GlobalPosition - _dragOffset);
+                _panel.AcceptEvent();
+            }
         }
-        else if (e is InputEventMouseMotion mm && _dragging)
+        catch (Exception ex)
         {
-            _panel.Position = Clamp(mm.GlobalPosition - _dragOffset);
-            _panel.AcceptEvent();
+            _dragging = false;
+            Errors.Report("Could not move the match rate panel", ex);
         }
     }
 
@@ -319,15 +390,20 @@ internal static class AccuracyPanel
         _settingsLoaded = true;
         try
         {
-            if (FileIO.Exists(SettingsPath) && JsonNode.Parse(FileIO.ReadAllText(SettingsPath)) is JsonObject s)
+            string path = SettingsPath();
+            if (FileIO.Exists(path) && JsonNode.Parse(FileIO.ReadAllText(path)) is JsonObject s)
             {
-                _position = new Vector2((float?)s["x"] ?? _position.X, (float?)s["y"] ?? _position.Y);
-                _collapsed = (bool?)s["collapsed"] ?? false;
+                if (JsonRead.TryNumber(s["x"], out double x) && JsonRead.TryNumber(s["y"], out double y))
+                {
+                    _position = new Vector2((float)x, (float)y);
+                }
+
+                _collapsed = JsonRead.IsTrue(s["collapsed"]);
             }
         }
         catch (Exception e)
         {
-            MainFile.Logger.Warn($"Could not read panel settings: {e.Message}");
+            Errors.Report("Could not read the panel settings, using the defaults", e);
         }
     }
 
@@ -335,13 +411,14 @@ internal static class AccuracyPanel
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
+            string path = SettingsPath();
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             JsonObject s = new() { ["x"] = _position.X, ["y"] = _position.Y, ["collapsed"] = _collapsed };
-            FileIO.WriteAllText(SettingsPath, s.ToJsonString());
+            FileIO.WriteAllText(path, s.ToJsonString());
         }
         catch (Exception e)
         {
-            MainFile.Logger.Warn($"Could not save panel settings: {e.Message}");
+            Errors.Report("Could not save the panel settings", e);
         }
     }
 }

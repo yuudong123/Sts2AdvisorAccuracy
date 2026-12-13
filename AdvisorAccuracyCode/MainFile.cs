@@ -21,31 +21,46 @@ public static class MainFile
             return;
         }
 
-        _harmony = new Harmony(ModId);
-        _harmony.PatchAll(Assembly.GetExecutingAssembly());
-
-        // SpireAdvisor may load before or after this mod, so hook it as soon as its assembly is there.
-        AppDomain.CurrentDomain.AssemblyLoad += OnAssemblyLoad;
-        foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+        try
         {
-            TryHook(assembly);
-        }
+            _harmony = new Harmony(ModId);
+            SaveSync.Install(_harmony);
 
-        Logger.Info("Advisor Accuracy initialized.");
+            // SpireAdvisor may load before or after this mod, so hook it as soon as its assembly is there.
+            AppDomain.CurrentDomain.AssemblyLoad += OnAssemblyLoad;
+            foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                TryHook(assembly);
+            }
+
+            Logger.Info("Advisor Accuracy initialized.");
+        }
+        catch (Exception e)
+        {
+            // Never let this mod's start-up take the game's mod loading down with it.
+            Logger.Warn($"Advisor Accuracy could not start: {e}");
+        }
     }
 
     private static void OnAssemblyLoad(object? sender, AssemblyLoadEventArgs args) => TryHook(args.LoadedAssembly);
 
+    /// <summary>Runs inside the runtime's assembly loading, for every assembly: must be cheap and must not throw.</summary>
     private static void TryHook(Assembly assembly)
     {
-        if (_harmony == null || AdvisorHook.Hooked || assembly.GetName().Name != AdvisorHook.AssemblyName)
+        try
         {
-            return;
-        }
+            if (_harmony == null || AdvisorHook.Hooked || assembly.IsDynamic || assembly.GetName().Name != AdvisorHook.AssemblyName)
+            {
+                return;
+            }
 
-        if (AdvisorHook.Install(_harmony, assembly))
-        {
+            // Installed or not, this was SpireAdvisor: there is no second assembly to wait for.
             AppDomain.CurrentDomain.AssemblyLoad -= OnAssemblyLoad;
+            AdvisorHook.Install(_harmony, assembly);
+        }
+        catch (Exception e)
+        {
+            Errors.Report("Could not look for SpireAdvisor", e);
         }
     }
 }

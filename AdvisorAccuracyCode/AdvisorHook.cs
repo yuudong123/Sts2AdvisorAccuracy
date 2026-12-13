@@ -6,8 +6,8 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Merchant;
-using MegaCrit.Sts2.Core.Entities.Rewards;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.Rewards;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
@@ -16,36 +16,51 @@ namespace AdvisorAccuracyCode;
 
 /// <summary>
 /// Reads SpireAdvisor's own bookkeeping instead of guessing what the player did. SpireAdvisor keeps the last
-/// decision it asked the model about (<c>_asked*</c> fields of <c>AdvisorLoop</c>) until the next decision shows
-/// up; then <c>ResolvePrevious</c> works out which of those actions the player took and stores it in
-/// <c>_prevAction</c>. Everything is looked up by name, so a SpireAdvisor update that renames these turns the
-/// mod off (logged once) rather than breaking the game.
+/// decision it asked its model about (the <c>_asked*</c> fields of <c>AdvisorLoop</c>) open until the next
+/// decision shows up; then <c>ResolvePrevious</c> works out which of those actions the player took, stores it in
+/// <c>_prevAction</c> and closes the decision. In one <c>OnFrame</c> call it resolves the old decision first and
+/// opens the new one after.
+/// <para>Everything is looked up by name. If SpireAdvisor changes so that a required name is gone, the hook is
+/// not installed and the mod stays idle (logged once). Errors while running are logged once each and skip that
+/// step; if every frame fails for a while, the hook switches itself off.</para>
 /// </summary>
 internal static class AdvisorHook
 {
     public const string AssemblyName = "SpireAdvisor";
-    private const string LoopTypeName = "SpireAdvisor.Advisor.AdvisorLoop";
 
+    /// <summary>The SpireAdvisor releases this hook was written against (1.9.x).</summary>
+    private const string TestedRelease = "1.9.";
+
+    private const string LoopTypeName = "SpireAdvisor.Advisor.AdvisorLoop";
+    private const int FailedFramesBeforeOff = 600;
+
+    // Required.
     private static FieldInfo? _askedOpen;
     private static FieldInfo? _askedStep;
     private static FieldInfo? _askedKind;
     private static FieldInfo? _asked;
     private static FieldInfo? _askedReply;
     private static FieldInfo? _prevAction;
-    private static FieldInfo? _autoPlay;
-    private static PropertyInfo? _autoPlayEnabled;
     private static FieldInfo? _actionVerb;
     private static FieldInfo? _actionSource;
     private static FieldInfo? _refKind;
     private static FieldInfo? _refObject;
 
-    private static readonly bool Debug = System.Environment.GetEnvironmentVariable("ADVISOR_ACCURACY_DEBUG") == "1";
+    // Optional: without them a little precision is lost, nothing more.
+    private static FieldInfo? _autoPlay;
+    private static PropertyInfo? _autoPlayEnabled;
+    private static FieldInfo? _inputEvents;
     private static PropertyInfo? _lastScan;
-    private static string? _lastScanText;
 
+    /// <summary>The decision SpireAdvisor has open, as captured when it was first shown.</summary>
     private static Asked? _pending;
-    private static int _lastSeenStep = -1;
-    private static bool _failed;
+
+    /// <summary>Whether SpireAdvisor had a decision open when its current <c>ResolvePrevious</c> call began.</summary>
+    private static bool _resolvingOpen;
+
+    private static int _failedFrames;
+    private static bool _off;
+    private static string? _lastScanText;
 
     public static bool Hooked { get; private set; }
 
@@ -57,124 +72,262 @@ internal static class AdvisorHook
             Type legalAction = assembly.GetType("SpireHost.Driver.LegalAction", throwOnError: true)!;
             Type gameRef = assembly.GetType("SpireHost.Driver.GameRef", throwOnError: true)!;
 
-            _askedOpen = Field(loop, "_askedOpen");
-            _askedStep = Field(loop, "_askedStep");
+            _askedOpen = Field(loop, "_askedOpen", typeof(bool));
+            _askedStep = Field(loop, "_askedStep", typeof(int));
             _askedKind = Field(loop, "_askedKind");
             _asked = Field(loop, "_asked");
             _askedReply = Field(loop, "_askedReply");
-            _prevAction = Field(loop, "_prevAction");
-            _autoPlay = Field(loop, "_autoPlay");
-            _autoPlayEnabled = _autoPlay.FieldType.GetProperty("Enabled")
-                               ?? throw new MissingMemberException(_autoPlay.FieldType.FullName, "Enabled");
+            _prevAction = Field(loop, "_prevAction", typeof(int));
             _actionVerb = Field(legalAction, "Verb");
             _actionSource = Field(legalAction, "Source");
             _refKind = Field(gameRef, "Kind");
             _refObject = Field(gameRef, "Object");
 
-            MethodInfo onFrame = AccessTools.Method(loop, "OnFrame")
-                                 ?? throw new MissingMethodException(LoopTypeName, "OnFrame");
-            MethodInfo resolve = AccessTools.Method(loop, "ResolvePrevious")
-                                 ?? throw new MissingMethodException(LoopTypeName, "ResolvePrevious");
-            MethodInfo assist = AccessTools.Method(loop, "AssistTop")
-                                ?? throw new MissingMethodException(LoopTypeName, "AssistTop");
+            MethodInfo onFrame = Method(loop, "OnFrame");
+            MethodInfo resolve = Method(loop, "ResolvePrevious");
 
-            harmony.Patch(resolve, postfix: new HarmonyMethod(typeof(AdvisorHook), nameof(ResolvePostfix)));
-            harmony.Patch(onFrame, postfix: new HarmonyMethod(typeof(AdvisorHook), nameof(OnFramePostfix)));
-            harmony.Patch(assist, postfix: new HarmonyMethod(typeof(AdvisorHook), nameof(AssistPostfix)));
-
+            _autoPlay = AccessTools.Field(loop, "_autoPlay");
+            _autoPlayEnabled = _autoPlay?.FieldType.GetProperty("Enabled");
+            _inputEvents = assembly.GetType("SpireAdvisor.Game.InputLog")?.GetField("Events", BindingFlags.Public | BindingFlags.Static);
             _lastScan = AccessTools.Property(loop, "LastScan");
+            if (_autoPlayEnabled == null || _autoPlayEnabled.PropertyType != typeof(bool))
+            {
+                _autoPlay = null;
+                MainFile.Logger.Warn("SpireAdvisor's auto-play switch was not found; moves it plays itself will be scored like the player's.");
+            }
+
+            harmony.Patch(resolve,
+                prefix: new HarmonyMethod(typeof(AdvisorHook), nameof(ResolvePrefix)),
+                postfix: new HarmonyMethod(typeof(AdvisorHook), nameof(ResolvePostfix)));
+            harmony.Patch(onFrame, postfix: new HarmonyMethod(typeof(AdvisorHook), nameof(OnFramePostfix)));
+
+            // The single-step assist key is newer than the rest; without it there is nothing to tell apart.
+            if (AccessTools.Method(loop, "AssistTop") is { } assist && assist.ReturnType == typeof(bool))
+            {
+                harmony.Patch(assist, postfix: new HarmonyMethod(typeof(AdvisorHook), nameof(AssistPostfix)));
+            }
+
             AdvisorStyle.Bind(assembly);
             Hooked = true;
-            MainFile.Logger.Info($"Hooked SpireAdvisor {assembly.GetName().Version}.");
+
+            string? version = ReleaseVersion(assembly);
+            MainFile.Logger.Info($"Hooked SpireAdvisor {version ?? "(version unknown)"}.");
+            if (version != null && !version.StartsWith(TestedRelease, StringComparison.Ordinal))
+            {
+                MainFile.Logger.Info($"This build was made for SpireAdvisor {TestedRelease}x; if the match rate looks wrong, check for an update of Advisor Accuracy.");
+            }
+
             return true;
         }
         catch (Exception e)
         {
-            MainFile.Logger.Warn($"SpireAdvisor found but could not be hooked, so accuracy stays off: {e.Message}");
+            MainFile.Logger.Warn($"SpireAdvisor was found but this version cannot be read, so the match rate stays off: {e.Message}");
             return false;
         }
     }
 
-    /// <summary>A run was reloaded: the decision SpireAdvisor had open belongs to the discarded timeline.</summary>
-    public static void ForgetPending()
+    /// <summary>
+    /// SpireAdvisor's release number. Its assembly version stays 1.0.0.0, so this comes from the mod manifest
+    /// beside the DLL; null if that cannot be read.
+    /// </summary>
+    private static string? ReleaseVersion(Assembly assembly)
     {
-        _pending = null;
-        _lastSeenStep = -1;
+        try
+        {
+            string? dir = Path.GetDirectoryName(assembly.Location);
+            string manifest = dir == null ? "" : Path.Combine(dir, AssemblyName + ".json");
+            if (File.Exists(manifest) && JsonNode.Parse(File.ReadAllText(manifest)) is JsonObject root
+                && root["version"] is JsonValue v && v.TryGetValue(out string? text))
+            {
+                return text;
+            }
+        }
+        catch (Exception e)
+        {
+            Errors.Report("Could not read SpireAdvisor's version", e);
+        }
+
+        return null;
     }
 
-    private static FieldInfo Field(Type type, string name) =>
-        AccessTools.Field(type, name) ?? throw new MissingFieldException(type.FullName, name);
+    /// <summary>A run is being loaded from a save: the decision SpireAdvisor had open belongs to what is discarded.</summary>
+    public static void ForgetPending() => _pending = null;
 
-    /// <summary>Notes each new asked decision while the game still shows it (room, combat, shop items).</summary>
-    private static void OnFramePostfix(object __instance)
+    /// <summary>
+    /// The game is writing a run save. If the player has already acted on the open decision, the save holds
+    /// that choice's outcome, although SpireAdvisor will only work out what was chosen after the save.
+    /// </summary>
+    public static void MarkPendingSaved(string runKey, long saveTime)
     {
-        if (_failed)
+        try
+        {
+            if (_pending is { } asked && asked.RunKey == runKey && PlayerActedOn(asked))
+            {
+                asked.SavedWith = saveTime;
+            }
+        }
+        catch (Exception e)
+        {
+            Errors.Report("Could not tie the open decision to the run save", e);
+        }
+    }
+
+    /// <summary>
+    /// Whether the player has made an input since the decision opened. SpireAdvisor logs the inputs it will match
+    /// against the decision; card picks in a card select are not among them, and the game never saves with one
+    /// still unanswered.
+    /// </summary>
+    private static bool PlayerActedOn(Asked asked)
+    {
+        if (asked.Kind == "CardSelect" || _inputEvents?.GetValue(null) is not ICollection events)
+        {
+            return true;
+        }
+
+        return events.Count > 0;
+    }
+
+    private static FieldInfo Field(Type type, string name, Type? fieldType = null)
+    {
+        FieldInfo field = AccessTools.Field(type, name) ?? throw new MissingFieldException(type.FullName, name);
+        if (fieldType != null && field.FieldType != fieldType)
+        {
+            throw new MissingFieldException($"{type.FullName}.{name} is {field.FieldType.Name}, not {fieldType.Name}");
+        }
+
+        return field;
+    }
+
+    private static MethodInfo Method(Type type, string name) =>
+        AccessTools.Method(type, name) ?? throw new MissingMethodException(type.FullName, name);
+
+    private static void ResolvePrefix(object __instance)
+    {
+        if (_off)
         {
             return;
         }
 
         try
         {
-            if (Debug)
+            _resolvingOpen = _askedOpen!.GetValue(__instance) is true;
+        }
+        catch (Exception e)
+        {
+            _resolvingOpen = false;
+            Errors.Report("Could not read SpireAdvisor's open decision", e);
+        }
+    }
+
+    /// <summary>SpireAdvisor has closed its open decision: pass on what it says the player chose.</summary>
+    private static void ResolvePostfix(object __instance)
+    {
+        if (_off)
+        {
+            return;
+        }
+
+        // Whatever happens below, the decision is closed on SpireAdvisor's side.
+        Asked? asked = _pending;
+        _pending = null;
+        bool wasOpen = _resolvingOpen;
+        _resolvingOpen = false;
+        if (asked == null || !wasOpen)
+        {
+            // Nothing was open: SpireAdvisor had dropped the decision (it resets when its model or a run
+            // changes) and asks again from scratch.
+            return;
+        }
+
+        try
+        {
+            int action = _prevAction!.GetValue(__instance) is int a ? a : -1;
+            JsonObject? reply = _askedReply!.GetValue(__instance) as JsonObject;
+            AccuracyTracker.Record(asked, action, reply, AutoPlayOn(__instance) || asked.Assisted);
+        }
+        catch (Exception e)
+        {
+            Errors.Report("Could not score a choice", e);
+        }
+    }
+
+    /// <summary>Every frame: capture a newly opened decision while the game still shows it, then tick.</summary>
+    private static void OnFramePostfix(object __instance)
+    {
+        if (_off)
+        {
+            return;
+        }
+
+        bool ok = true;
+        Asked? opened = null;
+        try
+        {
+            if (AccuracyTracker.Debug)
             {
                 LogScan(__instance);
             }
 
-            bool open = (bool)_askedOpen!.GetValue(__instance)!;
-            int step = (int)_askedStep!.GetValue(__instance)!;
-            if (!open || step == _lastSeenStep)
+            bool open = _askedOpen!.GetValue(__instance) is true;
+            int step = _askedStep!.GetValue(__instance) is int s ? s : -1;
+            if (!open)
             {
-                SafeTick();
-                return;
+                // Closed without a resolve: SpireAdvisor dropped the decision.
+                _pending = null;
             }
-
-            _lastSeenStep = step;
-            _pending = Capture(__instance, step);
-            SafeTick();
-            AccuracyTracker.OnAsked(_pending);
+            else if (_pending == null || _pending.Step != step)
+            {
+                // SpireAdvisor numbers decisions from 1 again in every new or reloaded run, so the number
+                // only says "new" when it differs; a resolved decision has already cleared _pending.
+                _pending = null;
+                _pending = opened = Capture(__instance, step);
+            }
         }
         catch (Exception e)
         {
-            Fail(e);
-        }
-    }
-
-    /// <summary>The player has acted on the asked decision: score it.</summary>
-    private static void ResolvePostfix(object __instance)
-    {
-        if (_failed)
-        {
-            return;
+            ok = false;
+            Errors.Report("Could not read SpireAdvisor's decision", e);
         }
 
         try
         {
-            Asked? asked = _pending;
-            _pending = null;
-            if (asked == null)
+            AccuracyTracker.Tick();
+            if (opened != null)
             {
-                return;
+                AccuracyTracker.OnAsked(opened);
             }
-
-            int action = (int)_prevAction!.GetValue(__instance)!;
-            JsonObject? reply = _askedReply!.GetValue(__instance) as JsonObject;
-            object? autoPlay = _autoPlay!.GetValue(__instance);
-            bool auto = autoPlay != null && (bool)_autoPlayEnabled!.GetValue(autoPlay)!;
-            AccuracyTracker.Record(asked, action, reply, auto || asked.Assisted);
         }
         catch (Exception e)
         {
-            Fail(e);
+            ok = false;
+            Errors.Report("Could not update the match rate", e);
+        }
+
+        if (ok)
+        {
+            _failedFrames = 0;
+        }
+        else if (++_failedFrames >= FailedFramesBeforeOff)
+        {
+            _off = true;
+            _pending = null;
+            MainFile.Logger.Warn("The match rate is switched off until the game restarts: reading SpireAdvisor failed on every frame (see the warnings above).");
         }
     }
 
-    /// <summary>F9 played the advisor's top action for the player: that move is not the player's.</summary>
+    /// <summary>The assist key played SpireAdvisor's top action for the player: that move is not the player's.</summary>
     private static void AssistPostfix(bool __result)
     {
-        if (__result && _pending != null)
+        if (__result && _pending is { } asked)
         {
-            _pending.Assisted = true;
+            asked.Assisted = true;
         }
+    }
+
+    private static bool AutoPlayOn(object loop)
+    {
+        object? autoPlay = _autoPlay?.GetValue(loop);
+        return autoPlay != null && _autoPlayEnabled!.GetValue(autoPlay) is true;
     }
 
     private static void LogScan(object loop)
@@ -195,45 +348,47 @@ internal static class AdvisorHook
 
     private static Asked Capture(object loop, int step)
     {
-        RunState? run = RunManager.Instance.DebugOnlyGetState();
+        RunState? run = RunIdentity.ActiveRun();
         AbstractRoom? room = run?.CurrentRoom;
-        IList actions = (IList)_asked!.GetValue(loop)!;
-        object?[] items = new object?[actions.Count];
-        bool[] proceed = new bool[actions.Count];
+        IList actions = _asked!.GetValue(loop) as IList ?? Array.Empty<object>();
+        int rows = actions.Count;
+
+        object?[] items = new object?[rows];
+        bool[] keepsReward = new bool[rows];
+        string?[] sameAs = new string?[rows];
         bool picksCard = false;
-        bool[] keepsReward = new bool[actions.Count];
-        string?[] sameAs = new string?[actions.Count];
         List<object?> offered = new();
-        List<object?> signature = new();
+        List<object?> signature = new(5 + rows * 3);
+
         Player? player = run?.Players.FirstOrDefault();
         if (player != null)
         {
             signature.Add(player.Gold);
-            signature.Add(player.Creature.CurrentHp);
-            signature.Add(player.Deck.Cards.Count);
-            signature.Add(player.Relics.Count);
-            signature.Add(player.PotionSlots.Count(potion => potion != null));
+            signature.Add(player.Creature?.CurrentHp ?? 0);
+            signature.Add(player.Deck?.Cards.Count ?? 0);
+            signature.Add(player.Relics?.Count ?? 0);
+            signature.Add(player.PotionSlots?.Count(potion => potion != null) ?? 0);
         }
 
-        for (int i = 0; i < actions.Count; i++)
+        for (int i = 0; i < rows; i++)
         {
-            object action = actions[i]!;
-            string verb = _actionVerb!.GetValue(action)!.ToString()!;
-            proceed[i] = verb == "Proceed";
-            picksCard |= verb == "SelectCard";
-            object source = _actionSource!.GetValue(action)!;
-            string refKind = _refKind!.GetValue(source)!.ToString()!;
-            object? refObject = _refObject!.GetValue(source);
+            object? action = actions[i];
+            string verb = action == null ? "" : _actionVerb!.GetValue(action)?.ToString() ?? "";
+            object? source = action == null ? null : _actionSource!.GetValue(action);
+            string refKind = source == null ? "" : _refKind!.GetValue(source)?.ToString() ?? "";
+            object? refObject = source == null ? null : _refObject!.GetValue(source);
+
             signature.Add(verb);
             signature.Add(refKind);
             signature.Add(refObject);
+            picksCard |= verb == "SelectCard";
             if (verb == "PickOfferCard")
             {
                 offered.Add(refObject);
             }
 
             // Skip on a card reward closes the screen but leaves the reward on the reward screen.
-            keepsReward[i] = refObject is CardRewardAlternative alt && alt.AfterSelected == PostAlternateCardRewardAction.EndSelectionAndDoNotCompleteReward;
+            keepsReward[i] = refObject is CardRewardAlternative { AfterSelected: PostAlternateCardRewardAction.EndSelectionAndDoNotCompleteReward };
             if (refKind == "ShopEntry" && refObject is MerchantEntry entry)
             {
                 items[i] = ShopItem(entry);
@@ -246,13 +401,13 @@ internal static class AdvisorHook
         return new Asked
         {
             Step = step,
-            Kind = _askedKind!.GetValue(loop)!.ToString()!,
-            InCombat = CombatManager.Instance.IsInProgress,
+            Kind = _askedKind!.GetValue(loop)?.ToString() ?? "",
+            InCombat = CombatManager.Instance?.IsInProgress ?? false,
             Room = room,
-            InMerchantRoom = room is MerchantRoom,
-            RunKey = AccuracyTracker.RunKeyOf(run),
+            InShopRoom = room is MerchantRoom,
+            RunKey = RunIdentity.ActiveKey(),
+            Rows = rows,
             Items = items,
-            Proceed = proceed,
             PicksCard = picksCard,
             Signature = signature.ToArray(),
             KeepsReward = keepsReward,
@@ -274,27 +429,6 @@ internal static class AdvisorHook
     };
 
     /// <summary>
-    /// Run bookkeeping and the panel touch game state that can be half-built for a frame (loading a run), so an
-    /// error there skips the frame instead of turning the mod off. Logged once per kind of error.
-    /// </summary>
-    private static void SafeTick()
-    {
-        try
-        {
-            AccuracyTracker.Tick();
-        }
-        catch (Exception e)
-        {
-            if (_tickErrors.Add(e.GetType().FullName + e.StackTrace?.Split('\n').FirstOrDefault()))
-            {
-                MainFile.Logger.Warn($"Skipped a frame after an error: {e}");
-            }
-        }
-    }
-
-    private static readonly HashSet<string> _tickErrors = new();
-
-    /// <summary>
     /// What an option gives, for telling identical options apart from different ones: two copies of the same card
     /// (same upgrade and enchantment), potion or relic are the same choice. Null for anything else.
     /// </summary>
@@ -306,89 +440,4 @@ internal static class AdvisorHook
         RelicModel relic => $"relic:{relic.Id}",
         _ => null,
     };
-
-    private static void Fail(Exception e)
-    {
-        _failed = true;
-        MainFile.Logger.Warn($"Accuracy turned off after an error reading SpireAdvisor: {e}");
-    }
-}
-
-/// <summary>One decision SpireAdvisor asked the model about, as it looked when it was shown.</summary>
-internal sealed class Asked
-{
-    public int Step;
-    public string Kind = "";
-    public bool InCombat;
-    public AbstractRoom? Room;
-    public bool InMerchantRoom;
-    public string? RunKey;
-
-    /// <summary>Per action row: the shop item it buys, or null.</summary>
-    public object?[] Items = Array.Empty<object?>();
-
-    /// <summary>Per action row: whether it leaves (PROCEED).</summary>
-    public bool[] Proceed = Array.Empty<bool>();
-
-    /// <summary>Whether any action selects a card (a card select that only offers confirm/cancel does not).</summary>
-    public bool PicksCard;
-
-    public bool Assisted;
-
-    /// <summary>
-    /// What the decision looked like: the player's gold, HP, deck size, relic and potion counts, then every action
-    /// (verb, target kind, target object). Cancelling a choice brings the same decision back with the same
-    /// signature; a choice that went through changes it.
-    /// </summary>
-    public object?[] Signature = Array.Empty<object?>();
-
-    /// <summary>Per action row: a key shared by rows that give exactly the same thing (null = unlike any other).</summary>
-    public string?[] SameAs = Array.Empty<string?>();
-
-    /// <summary>Per action row: whether taking it leaves a card reward on the reward screen to reopen (Skip).</summary>
-    public bool[] KeepsReward = Array.Empty<bool>();
-
-    /// <summary>The cards a card reward offers (the same objects every time the reward is opened).</summary>
-    public object?[] OfferedCards = Array.Empty<object?>();
-
-    /// <summary>Whether this is the same card reward reopened, whatever was taken from the reward screen meanwhile.</summary>
-    public bool SameCardOffer(Asked other)
-    {
-        if (Kind != "CardReward" || other.Kind != "CardReward" || !ReferenceEquals(Room, other.Room)
-            || OfferedCards.Length == 0 || OfferedCards.Length != other.OfferedCards.Length)
-        {
-            return false;
-        }
-
-        for (int i = 0; i < OfferedCards.Length; i++)
-        {
-            if (!ReferenceEquals(OfferedCards[i], other.OfferedCards[i]))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    public bool SameDecision(Asked other)
-    {
-        if (Kind != other.Kind || !ReferenceEquals(Room, other.Room) || Signature.Length != other.Signature.Length)
-        {
-            return false;
-        }
-
-        for (int i = 0; i < Signature.Length; i++)
-        {
-            object? a = Signature[i];
-            object? b = other.Signature[i];
-            bool same = a is string || a is ValueType ? Equals(a, b) : ReferenceEquals(a, b);
-            if (!same)
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
 }
