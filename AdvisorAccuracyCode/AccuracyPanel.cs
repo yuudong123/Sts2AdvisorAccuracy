@@ -124,6 +124,10 @@ internal static class AccuracyPanel
 
         _scale = AdvisorStyle.Scale;
         _font = AdvisorStyle.BodyFont;
+        if (AccuracyTracker.Debug)
+        {
+            MainFile.Logger.Info($"[debug] panel fonts: {_font?.ResourcePath ?? "(default)"} / {AdvisorStyle.BoldFont?.ResourcePath ?? "(default)"}");
+        }
         _shown = null;
         _viewport = Vector2.Zero;
 

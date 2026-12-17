@@ -1,6 +1,9 @@
 using System.Reflection;
 using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Localization;
+using MegaCrit.Sts2.Core.Localization.Fonts;
+using MegaCrit.Sts2.Core.Nodes;
 
 namespace AdvisorAccuracyCode;
 
@@ -41,9 +44,65 @@ internal static class AdvisorStyle
         _hud = _loop == null ? null : AccessTools.Field(_loop.FieldType, "_hud");
     }
 
-    public static Font? BodyFont => Get<Font>(_bodyFont);
+    public static Font? BodyFont => Get<Font>(_bodyFont) ?? GameFonts().Body;
 
-    public static Font? BoldFont => Get<Font>(_boldFont) ?? BodyFont;
+    public static Font? BoldFont
+    {
+        get
+        {
+            Font? advisorBody = Get<Font>(_bodyFont);
+            if (advisorBody != null)
+            {
+                return Get<Font>(_boldFont) ?? advisorBody;
+            }
+
+            (Font? body, Font? bold) = GameFonts();
+            return bold ?? body;
+        }
+    }
+
+    private static (Font? Body, Font? Bold) _gameFonts;
+    private static string? _gameFontsLanguage;
+    private static ulong _gameFontsTriedAt;
+
+    /// <summary>
+    /// The game's own fonts, picked the way SpireAdvisor picks its HUD fonts, for when SpireAdvisor is not there
+    /// (AIow alone): the substitute font of a language that needs one, else the font of the game's labels.
+    /// Looked up again when the language changes, and every two seconds while none is found.
+    /// </summary>
+    private static (Font? Body, Font? Bold) GameFonts()
+    {
+        try
+        {
+            string language = LocManager.Instance?.Language ?? "";
+            ulong now = Time.GetTicksMsec();
+            if (language == _gameFontsLanguage && (_gameFonts.Body != null || now - _gameFontsTriedAt < 2000))
+            {
+                return _gameFonts;
+            }
+
+            _gameFontsLanguage = language;
+            _gameFontsTriedAt = now;
+            if (language.Length > 0 && FontManager.NeedsFontSubstitution(language))
+            {
+                _gameFonts = (FontManager.GetSubstituteFont(language, FontType.Regular), FontManager.GetSubstituteFont(language, FontType.Bold));
+            }
+            else
+            {
+                Font? font = NGame.Instance?.FindChildren("*", "Label", true, false).OfType<Label>()
+                    .Select(l => l.GetThemeFont("font"))
+                    .FirstOrDefault(f => f != null && !string.IsNullOrEmpty(f.ResourcePath));
+                _gameFonts = (font, null);
+            }
+        }
+        catch (Exception e)
+        {
+            Errors.Report("Could not find the game's fonts, using the default font", e);
+            _gameFonts = (null, null);
+        }
+
+        return _gameFonts;
+    }
 
     public static float Scale
     {

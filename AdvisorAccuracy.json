@@ -3,7 +3,7 @@
   "name": "Advisor Accuracy",
   "author": "yuudong2",
   "description": "Shows how closely your choices outside combat match an AI advisor's recommendations (SpireAdvisor or AIow), with and without shops. Needs one of those mods.",
-  "version": "0.115.0.3",
+  "version": "0.115.0.4",
   "min_game_version": "0.115.0",
   "has_pck": false,
   "has_dll": true,
