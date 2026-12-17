@@ -65,6 +65,27 @@ Policy pooled = Policy.From(Reply((2, 0.4, false), (0, 0.3, false), (1, 0.3, fal
 Check("identical copy is the best option", pooled.Score(1), 1.0);
 Check("listed top is behind the pooled copies", pooled.Score(2), 0.4 / 0.6);
 
+// ---- Policy from logits (AIow): softmax, masked rows
+{
+    (double[] prob, bool[] banned) = Policy.Softmax(new[] { 2f, 1f, float.NegativeInfinity, 0f });
+    Check("softmax sums to one", prob.Sum(), 1.0);
+    Check("softmax ratio", prob[0] / prob[1], Math.E);
+    True("minus infinity is ruled out", banned[2]);
+    Check("ruled-out row has no probability", prob[2], 0.0);
+    Policy fromLogits = Policy.FromProbabilities(prob, banned)!;
+    Check("logit policy: best row", fromLogits.BestRow, 0);
+    Check("logit policy: score", fromLogits.Score(1), 1 / Math.E);
+    Check("logit policy: ruled-out row scores 0", fromLogits.Score(2), 0.0);
+    Check("logit policy: allowed rows", fromLogits.Unbanned, 3);
+    (double[] nan, bool[] nanBanned) = Policy.Softmax(new[] { float.NaN, 1f });
+    True("NaN is ruled out", nanBanned[0] && !nanBanned[1]);
+    Check("NaN row has no probability", nan[0], 0.0);
+    (_, bool[] none) = Policy.Softmax(new[] { float.NegativeInfinity, float.NegativeInfinity });
+    True("all ruled out", none.All(b => b));
+    True("mismatched lengths give no policy", Policy.FromProbabilities(new[] { 1.0 }, new[] { false, false }) == null);
+    Check("identical rows pool from logits", Policy.FromProbabilities(new[] { 0.4, 0.3, 0.3 }, new bool[3], new string?[] { null, "x", "x" })!.Score(0), 0.4 / 0.6);
+}
+
 // ---- Shop visits
 // Advisor wants A then B; player buys B then A, then leaves (row 2 = Proceed)
 ShopVisit swap = new(null);
@@ -218,8 +239,7 @@ int Moves(RunLedger l) => l.Tally.WithShops(l.Visit).Count;
     RunLedger l = new(new RunTally("run"));
     Asked map = D("Map", room1, "m");
     l.OnAsked(map);
-    l.Commit(2000, null);         // the game saves while entering the room
-    map.SavedWith = 2000;         // (the hook marks the open decision the player acted on)
+    l.Commit(2000, null, map);    // the game saves while entering the room, the map choice still unresolved
     l.Record(map, 1, half);       // SpireAdvisor resolves it when the next decision shows
     Check("counted at once, it cannot be cancelled", Moves(l), 1);
     Asked ev = D("Event", room2, "e");
@@ -254,6 +274,114 @@ int Moves(RunLedger l) => l.Tally.WithShops(l.Visit).Count;
     l.Record(rest, -1, null);
     l.OnAsked(D("Map", room1, "m"));
     Check("unscored move not counted", Moves(l), 0);
+}
+
+// ---- Potion rows: SpireAdvisor adds "use"/"discard" rows to most decisions while potions are held
+{
+    Asked forced = new() { Kind = "Map", Rows = 3, PotionRow = new[] { false, true, true } };
+    Policy travelBest = P((0, 0.9, false), (1, 0.06, false), (2, 0.04, false));
+    Policy potionBest = P((1, 0.7, false), (0, 0.2, false), (2, 0.1, false));
+    True("one path plus potion rows is no choice", RunLedger.KindOfChoice(forced, 0, travelBest) == null);
+    True("taking a potion row is a potion move", RunLedger.KindOfChoice(forced, 1, travelBest) == RunLedger.PotionKind);
+    True("passing up the potion the advisor wanted is a potion move", RunLedger.KindOfChoice(forced, 0, potionBest) == RunLedger.PotionKind);
+
+    Asked fork = new() { Kind = "Map", Rows = 3, PotionRow = new[] { false, false, true } };
+    True("two paths are a map choice", RunLedger.KindOfChoice(fork, 1, travelBest) == "Map");
+    True("a potion row at a fork is a potion move", RunLedger.KindOfChoice(fork, 2, travelBest) == RunLedger.PotionKind);
+
+    Asked shopLeave = new() { Kind = "Shop", Rows = 3, PotionRow = new[] { false, true, true } };
+    True("leaving a shop with nothing to buy is no step", RunLedger.KindOfChoice(shopLeave, 0, travelBest) == null);
+    True("a potion row in a shop stays a shop step", RunLedger.KindOfChoice(shopLeave, 1, travelBest) == "Shop");
+    True("no potions, one allowed option: no choice", RunLedger.KindOfChoice(new Asked { Kind = "Event", Rows = 2 }, 0, P((0, 1.0, false), (1, 0, true))) == null);
+
+    RunLedger l = new(new RunTally("run"));
+    Asked map = new() { Step = 1, Kind = "Map", Room = room1, Rows = 3, PotionRow = new[] { false, false, true }, Signature = new object?[] { 3 } };
+    l.OnAsked(map);
+    l.Record(map, 2, travelBest); // discards a potion on the map screen
+    Asked mapAgain = new() { Step = 2, Kind = "Map", Room = room1, Rows = 2, Signature = new object?[] { 2 } };
+    l.OnAsked(mapAgain);
+    l.Record(mapAgain, 0, half);
+    l.OnAsked(D("Event", room2, "e"));
+    Check("potion move has its own row", l.Tally.Kinds[RunLedger.PotionKind].Count, 1);
+    Check("and the map move its own", l.Tally.Kinds["Map"].Count, 1);
+}
+
+// ---- A card select that takes several cards
+object prompt1 = new(), prompt2 = new(), prompt3 = new(), prompt4 = new();
+Asked CS(object prompt, int[] options, int[] picked) => new()
+{
+    Step = ++stepNo, Kind = "CardSelect", Room = room1, Rows = options.Length, PicksCard = true,
+    Prompt = prompt, Option = options, Picked = picked, Signature = new object?[] { prompt, string.Join(",", picked) },
+};
+
+{
+    // SpireAdvisor wants A then B; the player picks B then A: both picks are full marks
+    RunLedger l = new(new RunTally("run"));
+    Asked first = CS(prompt1, new[] { 0, 1, 2 }, new[] { 0, 0, 0 });
+    l.OnAsked(first);
+    l.Record(first, 1, P((0, 0.6, false), (1, 0.3, false), (2, 0.1, false)));
+    Asked second = CS(prompt1, new[] { 0, 2 }, new[] { 0, 1, 0 });
+    l.OnAsked(second);
+    l.Record(second, 0, P((0, 0.9, false), (1, 0.1, false)));
+    l.OnAsked(D("Map", room1, "m"));
+    Check("two picks counted", l.Tally.Kinds["CardSelect"].Count, 2);
+    Check("order of picks is free", l.Tally.Kinds["CardSelect"].Sum, 2.0);
+}
+
+{
+    // A worse card stays worse: B and C instead of A and B
+    RunLedger l = new(new RunTally("run"));
+    Asked first = CS(prompt2, new[] { 0, 1, 2 }, new[] { 0, 0, 0 });
+    l.OnAsked(first);
+    l.Record(first, 1, P((0, 0.6, false), (1, 0.3, false), (2, 0.1, false)));
+    Asked second = CS(prompt2, new[] { 0, 2 }, new[] { 0, 1, 0 });
+    l.OnAsked(second);
+    l.Record(second, 1, P((0, 0.9, false), (1, 0.1, false)));
+    l.OnAsked(D("Map", room1, "m"));
+    Check("picks that differ from the advisor's still cost", l.Tally.Kinds["CardSelect"].Sum, 0.3 / 0.6 + 0.1 / 0.9);
+}
+
+{
+    // Pick A, pick B, unpick A (a state not seen before), pick C: only B and C count
+    RunLedger l = new(new RunTally("run"));
+    Asked first = CS(prompt3, new[] { 0, 1, 2 }, new[] { 0, 0, 0 });
+    l.OnAsked(first);
+    l.Record(first, 0, P((0, 0.6, false), (1, 0.3, false), (2, 0.1, false)));
+    Asked second = CS(prompt3, new[] { 1, 2 }, new[] { 1, 0, 0 });
+    l.OnAsked(second);
+    l.Record(second, 0, P((0, 0.8, false), (1, 0.2, false)));
+    Asked third = CS(prompt3, new[] { 0, 2 }, new[] { 0, 1, 0 });
+    l.OnAsked(third);
+    Check("unpicked card's pick dropped", l.WaitingCount, 1);
+    l.Record(third, 1, P((0, 0.5, false), (1, 0.5, false)));
+    l.OnAsked(D("Map", room1, "m"));
+    Check("the two final picks counted", l.Tally.Kinds["CardSelect"].Count, 2);
+}
+
+{
+    // Neow: pick two cards; the game saves when the second is picked, before SpireAdvisor resolves it
+    RunLedger l = new(new RunTally("run"));
+    Asked first = CS(prompt4, new[] { 0, 1, 2 }, new[] { 0, 0, 0 });
+    l.OnAsked(first);
+    l.Record(first, 1, P((0, 0.6, false), (1, 0.3, false), (2, 0.1, false)));
+    Asked second = CS(prompt4, new[] { 0, 2 }, new[] { 0, 1, 0 });
+    l.OnAsked(second);
+    l.Commit(3000, room1, second);
+    Check("first pick waits for the second across the save", Moves(l), 0);
+    l.Record(second, 0, P((0, 0.9, false), (1, 0.1, false)));
+    Check("both picks counted once the second is known", l.Tally.Kinds["CardSelect"].Sum, 2.0);
+    True("floor restart after Neow", l.RevertTo(3000));
+    Check("both picks belong to the save", l.Tally.Kinds["CardSelect"].Count, 2);
+}
+
+{
+    // The run ends (death in an event): the last choice counts although no decision follows
+    RunLedger l = new(new RunTally("run"));
+    Asked ev = D("Event", room1, "e");
+    l.OnAsked(ev);
+    l.Record(ev, 1, half);
+    l.ConfirmAll();
+    Check("last choice of the run counted", Moves(l), 1);
 }
 
 // ---- Tally file

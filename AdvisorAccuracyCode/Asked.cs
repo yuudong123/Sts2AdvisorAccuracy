@@ -57,10 +57,39 @@ internal sealed class Asked
     /// <summary>The cards a card reward offers (the same objects every time the reward is opened).</summary>
     public object?[] OfferedCards = Array.Empty<object?>();
 
+    /// <summary>
+    /// Per action row: whether it uses or discards a potion. SpireAdvisor adds these to every map, event, rest,
+    /// shop, reward and treasure decision while the player holds potions.
+    /// </summary>
+    public bool[] PotionRow = Array.Empty<bool>();
+
+    /// <summary>
+    /// For a card select: the prompt it is a step of (the same object for every step of one prompt), or null
+    /// when that is not known.
+    /// </summary>
+    public object? Prompt;
+
+    /// <summary>
+    /// For a card select, per action row: the option it picks (SpireAdvisor's option number; identical cards
+    /// share one), or -1 for rows that pick no card.
+    /// </summary>
+    public int[] Option = Array.Empty<int>();
+
+    /// <summary>For a card select, per option: how many copies were already picked when it was shown.</summary>
+    public int[] Picked = Array.Empty<int>();
+
     public bool IsShopStep => Kind == "Shop";
 
     /// <summary>A card select opened from a shop (choosing the card to remove).</summary>
     public bool IsShopCardSelect => Kind == "CardSelect" && InShopRoom;
+
+    public bool IsPotionRow(int row) => row >= 0 && row < PotionRow.Length && PotionRow[row];
+
+    /// <summary>The card option <paramref name="row"/> picks, or -1.</summary>
+    public int OptionOf(int row) => row >= 0 && row < Option.Length ? Option[row] : -1;
+
+    /// <summary>The row that picks card option <paramref name="option"/>, or -1 if it is not on offer.</summary>
+    public int RowOfOption(int option) => option < 0 ? -1 : Array.IndexOf(Option, option);
 
     /// <summary>Whether taking <paramref name="action"/> leaves a card reward that can be reopened.</summary>
     public bool KeepsRewardOpen(int action) =>

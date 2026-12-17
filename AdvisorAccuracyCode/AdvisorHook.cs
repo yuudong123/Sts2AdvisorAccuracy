@@ -50,6 +50,10 @@ internal static class AdvisorHook
     private static FieldInfo? _autoPlay;
     private static PropertyInfo? _autoPlayEnabled;
     private static FieldInfo? _inputEvents;
+    private static FieldInfo? _refIndex;
+    private static FieldInfo? _askedSelection;
+    private static FieldInfo? _selectionPrompt;
+    private static FieldInfo? _askedPicked;
     private static PropertyInfo? _lastScan;
 
     /// <summary>The decision SpireAdvisor has open, as captured when it was first shown.</summary>
@@ -90,6 +94,18 @@ internal static class AdvisorHook
             _autoPlayEnabled = _autoPlay?.FieldType.GetProperty("Enabled");
             _inputEvents = assembly.GetType("SpireAdvisor.Game.InputLog")?.GetField("Events", BindingFlags.Public | BindingFlags.Static);
             _lastScan = AccessTools.Property(loop, "LastScan");
+
+            // For card selects that take several cards: which prompt a step belongs to, which option each row
+            // picks and what is already picked. Without these each pick is scored on its own.
+            _refIndex = AccessTools.Field(gameRef, "Index");
+            _askedSelection = AccessTools.Field(loop, "_askedSelection");
+            _selectionPrompt = _askedSelection == null ? null : AccessTools.Field(_askedSelection.FieldType, "Prompt");
+            _askedPicked = AccessTools.Field(loop, "_askedPicked");
+            if (_refIndex?.FieldType != typeof(int) || _selectionPrompt == null || _askedPicked?.FieldType != typeof(int[]))
+            {
+                _selectionPrompt = null;
+                MainFile.Logger.Warn("SpireAdvisor's card select details were not found; picks in a select that takes several cards are scored one by one.");
+            }
             if (_autoPlayEnabled == null || _autoPlayEnabled.PropertyType != typeof(bool))
             {
                 _autoPlay = null;
@@ -109,6 +125,7 @@ internal static class AdvisorHook
 
             AdvisorStyle.Bind(assembly);
             Hooked = true;
+            AccuracyTracker.SetHooked(AccuracyTracker.SpireAdvisor);
 
             string? version = ReleaseVersion(assembly);
             MainFile.Logger.Info($"Hooked SpireAdvisor {version ?? "(version unknown)"}.");
@@ -154,21 +171,20 @@ internal static class AdvisorHook
     public static void ForgetPending() => _pending = null;
 
     /// <summary>
-    /// The game is writing a run save. If the player has already acted on the open decision, the save holds
-    /// that choice's outcome, although SpireAdvisor will only work out what was chosen after the save.
+    /// The open decision of run <paramref name="runKey"/>, if the player has already acted on it. Asked while
+    /// the game writes a run save: that save then holds the choice's outcome, although SpireAdvisor will only
+    /// work out what was chosen after the save.
     /// </summary>
-    public static void MarkPendingSaved(string runKey, long saveTime)
+    public static Asked? OpenDecisionActedOn(string runKey)
     {
         try
         {
-            if (_pending is { } asked && asked.RunKey == runKey && PlayerActedOn(asked))
-            {
-                asked.SavedWith = saveTime;
-            }
+            return _pending is { } asked && asked.RunKey == runKey && PlayerActedOn(asked) ? asked : null;
         }
         catch (Exception e)
         {
             Errors.Report("Could not tie the open decision to the run save", e);
+            return null;
         }
     }
 
@@ -294,7 +310,7 @@ internal static class AdvisorHook
             AccuracyTracker.Tick();
             if (opened != null)
             {
-                AccuracyTracker.OnAsked(opened);
+                AccuracyTracker.OnAsked(AccuracyTracker.SpireAdvisor, opened);
             }
         }
         catch (Exception e)
@@ -356,6 +372,8 @@ internal static class AdvisorHook
         object?[] items = new object?[rows];
         bool[] keepsReward = new bool[rows];
         string?[] sameAs = new string?[rows];
+        bool[] potionRow = new bool[rows];
+        int[] option = new int[rows];
         bool picksCard = false;
         List<object?> offered = new();
         List<object?> signature = new(5 + rows * 3);
@@ -382,6 +400,8 @@ internal static class AdvisorHook
             signature.Add(refKind);
             signature.Add(refObject);
             picksCard |= verb == "SelectCard";
+            potionRow[i] = verb is "UsePotion" or "DiscardPotion";
+            option[i] = verb == "SelectCard" && source != null && _refIndex?.GetValue(source) is int index ? index : -1;
             if (verb == "PickOfferCard")
             {
                 offered.Add(refObject);
@@ -389,19 +409,30 @@ internal static class AdvisorHook
 
             // Skip on a card reward closes the screen but leaves the reward on the reward screen.
             keepsReward[i] = refObject is CardRewardAlternative { AfterSelected: PostAlternateCardRewardAction.EndSelectionAndDoNotCompleteReward };
+            int cost = 0;
             if (refKind == "ShopEntry" && refObject is MerchantEntry entry)
             {
                 items[i] = ShopItem(entry);
+                cost = entry.Cost; // the same thing at another price is another choice
             }
 
             string? content = ContentKey(items[i] ?? refObject);
-            sameAs[i] = content == null ? null : verb + "|" + content;
+            sameAs[i] = content == null ? null : $"{verb}|{content}|{cost}";
+        }
+
+        string kind = _askedKind!.GetValue(loop)?.ToString() ?? "";
+        object? prompt = null;
+        int[] picked = Array.Empty<int>();
+        if (kind == "CardSelect" && _selectionPrompt != null && _askedSelection!.GetValue(loop) is { } selection)
+        {
+            prompt = _selectionPrompt.GetValue(selection);
+            picked = _askedPicked!.GetValue(loop) is int[] counts ? (int[])counts.Clone() : picked;
         }
 
         return new Asked
         {
             Step = step,
-            Kind = _askedKind!.GetValue(loop)?.ToString() ?? "",
+            Kind = kind,
             InCombat = CombatManager.Instance?.IsInProgress ?? false,
             Room = room,
             InShopRoom = room is MerchantRoom,
@@ -413,6 +444,10 @@ internal static class AdvisorHook
             KeepsReward = keepsReward,
             SameAs = sameAs,
             OfferedCards = offered.ToArray(),
+            PotionRow = potionRow,
+            Prompt = prompt,
+            Option = option,
+            Picked = picked,
         };
     }
 
@@ -420,7 +455,7 @@ internal static class AdvisorHook
     /// What is for sale in a shop slot. The Courier restocks a bought slot by refilling the same entry object
     /// (<c>MerchantEntry.RestockAfterPurchase</c>), so the slot cannot stand for the item; the item object can.
     /// </summary>
-    private static object ShopItem(MerchantEntry entry) => entry switch
+    internal static object ShopItem(MerchantEntry entry) => entry switch
     {
         MerchantCardEntry card => (object?)card.CreationResult ?? entry,
         MerchantRelicEntry relic => (object?)relic.Model ?? entry,
@@ -432,7 +467,7 @@ internal static class AdvisorHook
     /// What an option gives, for telling identical options apart from different ones: two copies of the same card
     /// (same upgrade and enchantment), potion or relic are the same choice. Null for anything else.
     /// </summary>
-    private static string? ContentKey(object? target) => target switch
+    internal static string? ContentKey(object? target) => target switch
     {
         CardCreationResult result => ContentKey(result.Card),
         CardModel card => $"card:{card.Id}:{card.CurrentUpgradeLevel}:{card.Enchantment?.Id}",

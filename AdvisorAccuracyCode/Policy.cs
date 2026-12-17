@@ -53,6 +53,9 @@ internal sealed class Policy
     /// <summary>Rows SpireAdvisor allows.</summary>
     public int Unbanned { get; }
 
+    /// <summary>Whether SpireAdvisor allows <paramref name="row"/>.</summary>
+    public bool IsAllowed(int row) => row >= 0 && row < _banned.Length && !_banned[row];
+
     /// <summary>A row of the best option, or -1 if every probability is zero.</summary>
     public int BestRow { get; }
 
@@ -71,6 +74,62 @@ internal sealed class Policy
         }
 
         return Math.Min(1.0, _optionProb[row] / _best);
+    }
+
+    /// <summary>
+    /// A policy from probabilities per row (AIow's softmax). Null unless there is one value per row; rows that
+    /// are <paramref name="banned"/>, or whose probability is not a positive number, count as not allowed.
+    /// </summary>
+    public static Policy? FromProbabilities(double[] prob, bool[] banned, string?[]? sameAs = null)
+    {
+        if (prob.Length == 0 || prob.Length != banned.Length)
+        {
+            return null;
+        }
+
+        double[] p = new double[prob.Length];
+        bool[] b = new bool[prob.Length];
+        for (int i = 0; i < prob.Length; i++)
+        {
+            b[i] = banned[i] || double.IsNaN(prob[i]) || prob[i] <= 0;
+            p[i] = b[i] ? 0 : prob[i];
+        }
+
+        return new Policy(p, b, sameAs);
+    }
+
+    /// <summary>Softmax of policy logits; a logit of minus infinity or NaN is a row the model rules out.</summary>
+    public static (double[] Prob, bool[] Banned) Softmax(IReadOnlyList<float> logits)
+    {
+        double max = double.NegativeInfinity;
+        foreach (float l in logits)
+        {
+            if (!float.IsNaN(l) && !float.IsNegativeInfinity(l) && l > max)
+            {
+                max = l;
+            }
+        }
+
+        double[] prob = new double[logits.Count];
+        bool[] banned = new bool[logits.Count];
+        double sum = 0;
+        for (int i = 0; i < logits.Count; i++)
+        {
+            float l = logits[i];
+            banned[i] = float.IsNaN(l) || float.IsNegativeInfinity(l) || double.IsNegativeInfinity(max);
+            if (!banned[i])
+            {
+                prob[i] = Math.Exp(l - max);
+                sum += prob[i];
+            }
+        }
+
+        for (int i = 0; i < prob.Length; i++)
+        {
+            prob[i] = sum > 0 ? prob[i] / sum : 0;
+        }
+
+        return (prob, banned);
     }
 
     /// <summary>

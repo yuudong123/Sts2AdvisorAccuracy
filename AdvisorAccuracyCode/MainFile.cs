@@ -26,7 +26,8 @@ public static class MainFile
             _harmony = new Harmony(ModId);
             SaveSync.Install(_harmony);
 
-            // SpireAdvisor may load before or after this mod, so hook it as soon as its assembly is there.
+            // The advisor mods (SpireAdvisor, AIow) may load before or after this one, so hook each as soon as its
+            // assembly is there.
             AppDomain.CurrentDomain.AssemblyLoad += OnAssemblyLoad;
             foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
             {
@@ -49,18 +50,25 @@ public static class MainFile
     {
         try
         {
-            if (_harmony == null || AdvisorHook.Hooked || assembly.IsDynamic || assembly.GetName().Name != AdvisorHook.AssemblyName)
+            if (_harmony == null || assembly.IsDynamic)
             {
                 return;
             }
 
-            // Installed or not, this was SpireAdvisor: there is no second assembly to wait for.
-            AppDomain.CurrentDomain.AssemblyLoad -= OnAssemblyLoad;
-            AdvisorHook.Install(_harmony, assembly);
+            // Installed or not, each advisor's assembly comes once.
+            string? name = assembly.GetName().Name;
+            if (name == AdvisorHook.AssemblyName && !AdvisorHook.Hooked)
+            {
+                AdvisorHook.Install(_harmony, assembly);
+            }
+            else if (name == AiowHook.AssemblyName && !AiowHook.Hooked)
+            {
+                AiowHook.Install(_harmony, assembly);
+            }
         }
         catch (Exception e)
         {
-            Errors.Report("Could not look for SpireAdvisor", e);
+            Errors.Report("Could not look for an advisor mod", e);
         }
     }
 }

@@ -35,7 +35,7 @@ internal static class AccuracyPanel
     /// <summary>Rows are listed in a fixed order, so they do not jump around as the counts change.</summary>
     private static readonly string[] KindOrderList =
     {
-        "Map", "CardReward", "Event", "Rest", "CardSelect", "Bundle", "Crystal", RunLedger.ShopCardSelectKind,
+        "Map", "CardReward", "Event", "Rest", "CardSelect", "Bundle", "Crystal", RunLedger.PotionKind, RunLedger.ShopCardSelectKind,
     };
 
     private static bool _settingsLoaded;
@@ -43,12 +43,18 @@ internal static class AccuracyPanel
     private static bool _collapsed;
     private static bool _dragging;
     private static Vector2 _dragOffset;
+    private static Vector2 _pressedAt;
+
+    /// <summary>The advisor whose tally to show when both are installed (null: the default).</summary>
+    private static string? _advisor;
 
     /// <summary>Every frame: show the panel for <paramref name="ledger"/>'s run, or hide it when there is none.</summary>
-    public static void Sync(RunLedger? ledger)
+    public static void Sync()
     {
         try
         {
+            LoadSettings();
+            RunLedger? ledger = AccuracyTracker.Ledger;
             NGame? game = NGame.Instance;
             if (game == null || !GodotObject.IsInstanceValid(game))
             {
@@ -182,7 +188,11 @@ internal static class AccuracyPanel
 
     private static void Refresh(RunLedger ledger)
     {
-        string title = Text.Title;
+        string? source = AccuracyTracker.ShownSource;
+        bool several = AccuracyTracker.SeveralHooked;
+
+        // SpireAdvisor alone keeps the plain title it always had.
+        string title = several || source != AccuracyTracker.SpireAdvisor ? $"{Text.Title} · {source}" : Text.Title;
         if (ReferenceEquals(ledger, _shown) && ledger.Version == _shownVersion && title == _shownTitle)
         {
             return;
@@ -211,7 +221,7 @@ internal static class AccuracyPanel
         _shownVersion = ledger.Version;
         _shownTitle = title;
         _title!.Text = "◆ " + title;
-        _title.TooltipText = Text.Explain;
+        _title.TooltipText = string.Format(Text.Explain, source) + (several ? "\n" + Text.Switch : "");
         _title.MouseFilter = Control.MouseFilterEnum.Pass;
         SetValue(_without!, string.Format(Text.WithoutShops, Percent(without)), without);
         SetValue(_with!, string.Format(Text.WithShops, Percent(with)), with);
@@ -295,11 +305,20 @@ internal static class AccuracyPanel
                 {
                     _dragging = true;
                     _dragOffset = mb.GlobalPosition - _panel!.Position;
+                    _pressedAt = mb.GlobalPosition;
                 }
                 else if (_dragging)
                 {
                     _dragging = false;
                     _position = _panel!.Position;
+
+                    // A click on the title that did not move the panel switches advisor, when there are two.
+                    if (mb.GlobalPosition.DistanceTo(_pressedAt) < 4 * _scale && AccuracyTracker.SeveralHooked
+                        && _title != null && _title.IsVisibleInTree() && _title.GetGlobalRect().HasPoint(mb.GlobalPosition))
+                    {
+                        _advisor = AccuracyTracker.ShowNext();
+                    }
+
                     SaveSettings();
                 }
 
@@ -399,6 +418,8 @@ internal static class AccuracyPanel
                 }
 
                 _collapsed = JsonRead.IsTrue(s["collapsed"]);
+                _advisor = s["advisor"] is JsonValue a && a.TryGetValue(out string? name) ? name : null;
+                AccuracyTracker.Prefer(_advisor);
             }
         }
         catch (Exception e)
@@ -414,6 +435,10 @@ internal static class AccuracyPanel
             string path = SettingsPath();
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             JsonObject s = new() { ["x"] = _position.X, ["y"] = _position.Y, ["collapsed"] = _collapsed };
+            if (_advisor != null)
+            {
+                s["advisor"] = _advisor;
+            }
             FileIO.WriteAllText(path, s.ToJsonString());
         }
         catch (Exception e)

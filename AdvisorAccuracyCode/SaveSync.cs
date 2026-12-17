@@ -67,12 +67,12 @@ internal static class SaveSync
                 return;
             }
 
-            if (!AdvisorHook.Hooked)
+            if (!AccuracyTracker.AnyHooked)
             {
                 if (!_warnedNoAdvisor)
                 {
                     _warnedNoAdvisor = true;
-                    MainFile.Logger.Warn("SpireAdvisor is not loaded (or could not be read), so there is nothing to compare your choices with. Install SpireAdvisor to see the match rate.");
+                    MainFile.Logger.Warn("Neither SpireAdvisor nor AIow is loaded (or could be read), so there is nothing to compare your choices with. Install one of them to see the match rate.");
                 }
 
                 return;
@@ -90,12 +90,13 @@ internal static class SaveSync
     {
         try
         {
-            if (save == null || !AdvisorHook.Hooked)
+            if (save == null || !AccuracyTracker.AnyHooked)
             {
                 return;
             }
 
             AdvisorHook.ForgetPending();
+            AiowHook.ForgetPending();
             AccuracyTracker.RevertToSave(RunIdentity.KeyOf(save), save.SaveTime);
         }
         catch (Exception e)

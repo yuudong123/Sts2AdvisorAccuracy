@@ -11,10 +11,16 @@ namespace AdvisorAccuracyCode;
 /// back to it. The choice that caused a save (travelling on the map, the last choice of Neow) is resolved by
 /// SpireAdvisor only after the save, yet the save holds its outcome, so it is added to the remembered tally too.</para>
 /// <para><b>A shop visit is one move:</b> the mean of its steps (see <see cref="ShopVisit"/>).</para>
+/// <para><b>A card select that takes several cards</b> is scored pick by pick, each pick by the best of what
+/// was taken then and what was on offer then and taken later, so the order of the picks does not matter.</para>
+/// <para><b>When the run ends</b> (victory or death) the waiting choices count: nothing can be cancelled.</para>
 /// </summary>
 internal sealed class RunLedger
 {
     public const string ShopCardSelectKind = "ShopCardSelect";
+
+    /// <summary>Using or discarding a potion outside combat, or passing up a potion SpireAdvisor wanted used.</summary>
+    public const string PotionKind = "Potion";
 
     private readonly List<Tentative> _waiting = new();
     private readonly Action<string>? _trace;
@@ -43,6 +49,48 @@ internal sealed class RunLedger
 
     public void MarkStored() => NeedsStoring = false;
 
+    /// <summary>
+    /// The kind a choice is counted under, or null when it was no real choice.
+    /// <para>While the player holds potions, SpireAdvisor adds "use" and "discard" rows to most decisions, so
+    /// even a forced step (one path on the map, an event's leave page) has several rows. Such a step is a real
+    /// choice only if a potion row was taken, or SpireAdvisor's best option was one; it then counts as a potion
+    /// move. Otherwise a real choice needs two allowed options that are not potion rows.</para>
+    /// </summary>
+    public static string? KindOfChoice(Asked asked, int action, Policy policy)
+    {
+        if (!policy.CanScore)
+        {
+            return null;
+        }
+
+        int real = 0;
+        for (int row = 0; row < policy.Rows; row++)
+        {
+            if (policy.IsAllowed(row) && !asked.IsPotionRow(row))
+            {
+                real++;
+            }
+        }
+
+        bool tookPotion = asked.IsPotionRow(action);
+        if (real < 2 && !tookPotion && !asked.IsPotionRow(policy.BestRow))
+        {
+            return null;
+        }
+
+        if (asked.IsShopStep)
+        {
+            return asked.Kind; // potion rows in a shop are steps of the visit like any other
+        }
+
+        if (real < 2 || tookPotion)
+        {
+            return PotionKind;
+        }
+
+        return asked.IsShopCardSelect ? ShopCardSelectKind : asked.Kind;
+    }
+
     /// <summary>A new decision is on screen: settle the waiting choices against it.</summary>
     public void OnAsked(Asked asked)
     {
@@ -53,6 +101,8 @@ internal sealed class RunLedger
             _trace?.Invoke($"step {asked.Step} skipped card reward reopened: skip dropped");
             _waiting.RemoveAt(reopened);
         }
+
+        DropUnpickedCards(asked);
 
         int again = _waiting.FindLastIndex(t => !t.KeepsRewardOpen && t.Asked.SameDecision(asked));
         if (again >= 0)
@@ -67,7 +117,7 @@ internal sealed class RunLedger
         {
             // A skipped card reward can still be reopened while the reward screen is up.
             bool rewardScreen = !roomChanged && asked.Kind is "Reward" or "CardReward";
-            Confirm(keepSkippedRewards: rewardScreen);
+            Confirm(rewardScreen ? t => t.KeepsRewardOpen : null);
         }
 
         if (Visit != null && (!(asked.IsShopStep || asked.IsShopCardSelect) || !ReferenceEquals(Visit.Room, asked.Room)))
@@ -83,41 +133,47 @@ internal sealed class RunLedger
     /// </summary>
     public void Record(Asked asked, int action, Policy? policy)
     {
-        if (policy != null && !asked.IsShopStep && asked.SavedWith is long saveTime
-            && Tally.Committed is { } committed && committed.SaveTime == saveTime)
+        _waiting.Add(new Tentative(asked, action, policy));
+        if (asked.SavedWith is long saveTime && Tally.Committed?.SaveTime == saveTime)
         {
             // The game saved the run after this choice and before SpireAdvisor resolved it: the save holds its
             // outcome, so it cannot be cancelled any more and it belongs to the tally remembered with that save.
-            string kind = KindOf(asked);
-            double score = policy.Score(action);
-            Tally.Add(kind, score);
-            committed.Add(kind, score);
-            Version++;
-            NeedsStoring = true;
-            _trace?.Invoke($"step {asked.Step} {kind} confirmed with save {saveTime} score={score:0.000}");
-            return;
+            Confirm(t => t.Asked.SavedWith != saveTime);
         }
-
-        _waiting.Add(new Tentative(asked, action, policy));
     }
-
-    private static string KindOf(Asked asked) => asked.IsShopCardSelect ? ShopCardSelectKind : asked.Kind;
 
     /// <summary>
     /// The game saved the run: everything chosen so far went through, and the tally is remembered with the
-    /// save's time. <paramref name="currentRoom"/> is the room the player is in now.
+    /// save's time. <paramref name="currentRoom"/> is the room the player is in now. <paramref name="open"/>
+    /// is the decision the player has acted on but SpireAdvisor has not resolved yet, if any: the save holds
+    /// its outcome too, so it will join this save's tally when it is resolved.
     /// </summary>
-    public void Commit(long saveTime, object? currentRoom)
+    public void Commit(long saveTime, object? currentRoom, Asked? open = null)
     {
-        Confirm(keepSkippedRewards: false);
+        // Earlier picks of the card select that is still open are scored together with its last pick.
+        object? prompt = open?.Prompt;
+        Confirm(prompt == null ? null : t => ReferenceEquals(t.Asked.Prompt, prompt));
+        foreach (Tentative t in _waiting)
+        {
+            t.Asked.SavedWith = saveTime;
+        }
+
         if (Visit != null && !ReferenceEquals(Visit.Room, currentRoom))
         {
             CloseVisit();
         }
 
         Tally.Commit(saveTime);
+        if (open != null)
+        {
+            open.SavedWith = saveTime;
+        }
+
         NeedsStoring = true;
     }
+
+    /// <summary>The run is over (victory or death): nothing can be cancelled any more.</summary>
+    public void ConfirmAll() => Confirm();
 
     /// <summary>
     /// The run is being loaded from the save made at <paramref name="saveTime"/>: forget what was in progress
@@ -151,8 +207,48 @@ internal sealed class RunLedger
         Version++;
     }
 
-    /// <summary>Counts the waiting choices, in the order they were made.</summary>
-    private void Confirm(bool keepSkippedRewards)
+    /// <summary>
+    /// A card select shows how many copies of each option are picked. If fewer are picked than the waiting
+    /// choices of that prompt picked, the player has unpicked some: drop the latest pick of each such option.
+    /// </summary>
+    private void DropUnpickedCards(Asked asked)
+    {
+        if (asked.Prompt == null)
+        {
+            return;
+        }
+
+        for (int i = _waiting.Count - 1; i >= 0; i--)
+        {
+            Tentative t = _waiting[i];
+            int option = ReferenceEquals(t.Asked.Prompt, asked.Prompt) ? t.Asked.OptionOf(t.Action) : -1;
+            if (option < 0)
+            {
+                continue;
+            }
+
+            int picked = option < asked.Picked.Length ? asked.Picked[option] : 0;
+            int waiting = 0;
+            for (int j = 0; j <= i; j++)
+            {
+                if (ReferenceEquals(_waiting[j].Asked.Prompt, asked.Prompt) && _waiting[j].Asked.OptionOf(_waiting[j].Action) == option)
+                {
+                    waiting++;
+                }
+            }
+
+            if (waiting > picked)
+            {
+                _trace?.Invoke($"step {asked.Step} card unpicked: step {t.Asked.Step} dropped");
+                _waiting.RemoveAt(i);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Counts the waiting choices in the order they were made, except those <paramref name="keep"/> holds back.
+    /// </summary>
+    private void Confirm(Func<Tentative, bool>? keep = null)
     {
         if (_waiting.Count == 0)
         {
@@ -160,43 +256,17 @@ internal sealed class RunLedger
         }
 
         List<Tentative>? kept = null;
-        foreach (Tentative t in _waiting)
+        for (int i = 0; i < _waiting.Count; i++)
         {
-            Asked asked = t.Asked;
-            if (keepSkippedRewards && t.KeepsRewardOpen)
+            Tentative t = _waiting[i];
+            if (keep != null && keep(t))
             {
                 (kept ??= new List<Tentative>()).Add(t);
-                continue;
             }
-
-            if (Visit != null && !ReferenceEquals(Visit.Room, asked.Room))
+            else
             {
-                CloseVisit();
+                Count(t, i);
             }
-
-            if (asked.IsShopStep)
-            {
-                Visit ??= new ShopVisit(asked.Room);
-                Visit.Steps.Add(new ShopStep(
-                    t.Policy,
-                    asked.Items,
-                    t.Action,
-                    t.Action >= 0 && t.Action < asked.Items.Length ? asked.Items[t.Action] : null));
-                Version++;
-                continue;
-            }
-
-            if (t.Policy == null)
-            {
-                continue;
-            }
-
-            string kind = KindOf(asked);
-            double score = t.Policy.Score(t.Action);
-            Tally.Add(kind, score);
-            Version++;
-            NeedsStoring = true;
-            _trace?.Invoke($"step {asked.Step} {kind} confirmed score={score:0.000}");
         }
 
         _waiting.Clear();
@@ -204,6 +274,77 @@ internal sealed class RunLedger
         {
             _waiting.AddRange(kept);
         }
+    }
+
+    /// <summary>Counts the waiting choice at <paramref name="index"/>.</summary>
+    private void Count(Tentative t, int index)
+    {
+        Asked asked = t.Asked;
+        if (Visit != null && !ReferenceEquals(Visit.Room, asked.Room))
+        {
+            CloseVisit();
+        }
+
+        if (asked.IsShopStep)
+        {
+            Visit ??= new ShopVisit(asked.Room);
+            Visit.Steps.Add(new ShopStep(
+                t.Policy,
+                asked.Items,
+                t.Action,
+                t.Action >= 0 && t.Action < asked.Items.Length ? asked.Items[t.Action] : null));
+            Version++;
+            return;
+        }
+
+        if (t.Policy == null)
+        {
+            return;
+        }
+
+        string kind = KindOfChoice(asked, t.Action, t.Policy) ?? asked.Kind;
+        double score = ScoreWithLaterPicks(t, index);
+        Tally.Add(kind, score);
+        bool saved = asked.SavedWith is long saveTime && Tally.Committed is { } committed && committed.SaveTime == saveTime;
+        if (saved)
+        {
+            Tally.Committed!.Add(kind, score);
+        }
+
+        Version++;
+        NeedsStoring = true;
+        _trace?.Invoke($"step {asked.Step} {kind} confirmed{(saved ? $" with save {asked.SavedWith}" : "")} score={score:0.000}");
+    }
+
+    /// <summary>
+    /// A pick in a card select that takes several cards is scored by the best of the card picked there and the
+    /// cards that were on offer there and picked later in the same prompt: picking SpireAdvisor's two cards in
+    /// the other order costs nothing.
+    /// </summary>
+    private double ScoreWithLaterPicks(Tentative t, int index)
+    {
+        double score = t.Policy!.Score(t.Action);
+        if (t.Asked.Prompt == null)
+        {
+            return score;
+        }
+
+        for (int i = index + 1; i < _waiting.Count; i++)
+        {
+            Tentative later = _waiting[i];
+            if (!ReferenceEquals(later.Asked.Prompt, t.Asked.Prompt))
+            {
+                continue;
+            }
+
+            int row = t.Asked.RowOfOption(later.Asked.OptionOf(later.Action));
+            if (row >= 0)
+            {
+                score = Math.Max(score, t.Policy.Score(row));
+            }
+        }
+
+        return score;
     }
 
     private void CloseVisit()
