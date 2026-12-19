@@ -351,7 +351,7 @@ internal static class AiowHook
         _pending = new Pending(asked, rows, policy);
         if (AccuracyTracker.Debug)
         {
-            MainFile.Logger.Info($"[debug] AIow step {asked.Step} {asked.Kind}: {string.Join(" | ", rows.Select(r => r.Kind))}");
+            MainFile.Logger.Info($"[debug] AIow step {asked.Step} {asked.Kind}: {string.Join(" | ", rows.Select(r => r.Kind))} logits [{string.Join(", ", logits?.Select(l => l.ToString("0.###")) ?? Array.Empty<string>())}]");
         }
 
         return asked;
@@ -528,9 +528,10 @@ internal static class AiowHook
 
     /// <summary>
     /// The row of <paramref name="rows"/> the inputs chose, or -1 when there was none, several that disagree, or
-    /// one that matches no row. A Leave after the choice is the game moving on by itself (a proceed option, a
-    /// purchase that closes the shop), and a confirm after a card pick finishes that pick, unless leaving or
-    /// confirming was a row of its own.
+    /// one that matches no row. Inputs after the choice of a kind the decision did not offer come from what the
+    /// choice led to: the game moving on by itself (a proceed option, a purchase that closes the shop), the
+    /// confirm that finishes a card pick, or a screen AIow handles without asking (a reward screen opened by a
+    /// Neow relic, a chest with one relic).
     /// </summary>
     private static int Match(Row[] rows, IReadOnlyList<PlayerEvent> events)
     {
@@ -545,8 +546,10 @@ internal static class AiowHook
             int k = MatchOne(rows, e);
             if (k < 0)
             {
-                // Confirming the picked card where confirming was not an action of its own is part of the pick.
-                if (e.Kind is "Leave" or "ConfirmSelection" && found >= 0 && !rows.Any(r => r.Kind == e.Kind))
+                // After the choice, an input of a kind this decision did not offer belongs to a screen the choice
+                // led to that AIow does not ask about (a reward screen, a one-relic chest, leaving, confirming the
+                // picked card).
+                if (found >= 0 && !rows.Any(r => r.Kind == e.Kind))
                 {
                     continue;
                 }
