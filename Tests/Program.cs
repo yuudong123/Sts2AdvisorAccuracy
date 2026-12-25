@@ -84,7 +84,25 @@ Check("listed top is behind the pooled copies", pooled.Score(2), 0.4 / 0.6);
     True("all ruled out", none.All(b => b));
     True("mismatched lengths give no policy", Policy.FromProbabilities(new[] { 1.0 }, new[] { false, false }) == null);
     Check("identical rows pool from logits", Policy.FromProbabilities(new[] { 0.4, 0.3, 0.3 }, new bool[3], new string?[] { null, "x", "x" })!.Score(0), 0.4 / 0.6);
+
+    // Five Strikes and a Defend: AIow rates the first Strike only and masks the other four.
+    float masked = float.NegativeInfinity;
+    string?[] cards = { "strike", "strike", "strike", "strike", "strike", "defend", null };
+    (prob, banned) = Policy.Softmax(new[] { 40f, masked, masked, masked, masked, 0f, masked });
+    Policy strikes = Policy.FromProbabilities(prob, banned, cards)!;
+    True("every masked copy scores like the rated one", Enumerable.Range(0, 5).All(row => strikes.Score(row) == 1.0));
+    True("another card still scores low", strikes.Score(5) < 0.001);
+    Check("masked row without a rated copy scores 0", strikes.Score(6), 0.0);
+    Check("masked copies are no further options", strikes.Unbanned, 2);
+    Check("the rated copy stays the best row", strikes.BestRow, 0);
+    (prob, banned) = Policy.Softmax(new[] { 0f, masked, 1f });
+    Check("a copy of the second best card gets that card's score", Policy.FromProbabilities(prob, banned, new string?[] { "strike", "strike", "defend" })!.Score(1), 1 / Math.E);
+    (prob, banned) = Policy.Softmax(new[] { 0f, masked, masked });
+    True("only copies of one card is no choice", !Policy.FromProbabilities(prob, banned, new string?[] { "strike", "strike", "strike" })!.CanScore);
 }
+
+// SpireAdvisor's own bans stay bans, whatever else is on offer.
+Check("a banned copy in a reply scores 0", Policy.From(Reply((0, 0.6, false), (1, 0, true), (2, 0.4, false)), 3, new[] { "x", "x", null })!.Score(1), 0.0);
 
 // ---- Shop visits
 // Advisor wants A then B; player buys B then A, then leaves (row 2 = Proceed)

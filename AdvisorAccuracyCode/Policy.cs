@@ -12,7 +12,7 @@ internal sealed class Policy
 
     private readonly double _best;
 
-    private Policy(double[] prob, bool[] banned, string?[]? sameAs)
+    private Policy(double[] prob, bool[] banned, string?[]? sameAs, bool maskedCopies = false)
     {
         _banned = banned;
         Unbanned = banned.Count(b => !b);
@@ -33,6 +33,25 @@ internal sealed class Policy
                 if (!banned[j] && (j == i || (key != null && j < sameAs!.Length && sameAs[j] == key)))
                 {
                     _optionProb[i] += prob[j];
+                }
+            }
+        }
+
+        // AIow rates only one of the actions it sees as identical and masks the other copies (their logit is
+        // minus infinity). A masked copy is that same choice, so it scores like the rated one; it stays out of
+        // Unbanned, so copies never count as further options.
+        if (maskedCopies && sameAs != null)
+        {
+            int n = Math.Min(prob.Length, sameAs.Length);
+            for (int i = 0; i < n; i++)
+            {
+                for (int j = 0; j < n && banned[i] && sameAs[i] != null; j++)
+                {
+                    if (!banned[j] && sameAs[j] == sameAs[i])
+                    {
+                        _optionProb[i] = _optionProb[j];
+                        break;
+                    }
                 }
             }
         }
@@ -64,11 +83,12 @@ internal sealed class Policy
 
     /// <summary>
     /// The move's score: the probability of the chosen option relative to the best option, so the best option
-    /// scores 100% and a near tie (49.9% against 50.1%) scores nearly 100%. Banned and unknown rows score 0.
+    /// scores 100% and a near tie (49.9% against 50.1%) scores nearly 100%. Banned and unknown rows score 0,
+    /// except AIow's masked copies of a rated row.
     /// </summary>
     public double Score(int row)
     {
-        if (row < 0 || row >= _banned.Length || _banned[row] || _best <= 0)
+        if (row < 0 || row >= _banned.Length || _best <= 0)
         {
             return 0.0;
         }
@@ -78,7 +98,8 @@ internal sealed class Policy
 
     /// <summary>
     /// A policy from probabilities per row (AIow's softmax). Null unless there is one value per row; rows that
-    /// are <paramref name="banned"/>, or whose probability is not a positive number, count as not allowed.
+    /// are <paramref name="banned"/>, or whose probability is not a positive number, count as not allowed; one
+    /// that is identical to an allowed row by <paramref name="sameAs"/> still scores like that row.
     /// </summary>
     public static Policy? FromProbabilities(double[] prob, bool[] banned, string?[]? sameAs = null)
     {
@@ -95,7 +116,7 @@ internal sealed class Policy
             p[i] = b[i] ? 0 : prob[i];
         }
 
-        return new Policy(p, b, sameAs);
+        return new Policy(p, b, sameAs, maskedCopies: true);
     }
 
     /// <summary>Softmax of policy logits; a logit of minus infinity or NaN is a row the model rules out.</summary>
